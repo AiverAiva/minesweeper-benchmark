@@ -13,6 +13,7 @@ still accepted in case a gateway ignores the stream flag.
 from __future__ import annotations
 
 import json
+import os
 import time
 import urllib.error
 import urllib.request
@@ -93,6 +94,7 @@ def complete_chat(
     timeout: float = 120,
     max_tokens: int | None = None,
     deadline: float | None = None,
+    idle_timeout: float | None = None,
     extra_body: dict | None = None,
     include_usage: bool = True,
     post=None,
@@ -104,6 +106,8 @@ def complete_chat(
     `max_tokens` caps output (reasoning included on most servers). `deadline` is a
     wall-clock limit in seconds for one attempt: the stream is cut there, the
     partial reply is kept, and the completion is marked `deadline` (not retried).
+    `idle_timeout` aborts (and retries) an attempt whose stream delivers no new tokens
+    for that many seconds, even if the socket still carries keep-alive bytes.
     `extra_body` is merged into the request last, for provider switches.
     """
     sender = urllib_post if post is None else post
@@ -131,7 +135,15 @@ def complete_chat(
         cut = False
         try:
             if post is None:
-                status, raw, cut = stream_post(url, headers, body, timeout, deadline)
+                status, raw, cut = stream_post(
+                    url,
+                    headers,
+                    body,
+                    timeout,
+                    deadline,
+                    idle_timeout=idle_timeout,
+                    heartbeat=os.environ.get("MS_HEARTBEAT") or None,
+                )
             else:
                 status, raw = sender(url, headers, body, timeout)
         except Exception as error:
@@ -248,18 +260,34 @@ def build_body(
     return body
 
 
+class ContentIdleTimeout(TimeoutError):
+    """The stream stayed open but carried no new reasoning, content, or tool tokens."""
+
+
 def stream_post(
-    url: str, headers: dict, body: dict, timeout: float, deadline: float | None
+    url: str,
+    headers: dict,
+    body: dict,
+    timeout: float,
+    deadline: float | None,
+    idle_timeout: float | None = None,
+    heartbeat: str | None = None,
 ) -> tuple[int, str, bool]:
     """POST and read the SSE body line by line. Returns (status, text, deadline_hit).
 
     `timeout` is the idle-read timeout: a read that gets no bytes for that long raises
-    (and the caller retries). `deadline` bounds the whole attempt, even on a silent socket.
-    Only whole lines are kept, so a cut stream still parses.
+    (and the caller retries). `idle_timeout` is the content-idle timeout: bytes that
+    carry no new tokens (keep-alive comments, empty deltas, trickles) do not count, so
+    a stream that stays open but stops generating raises `ContentIdleTimeout` (retried).
+    `deadline` bounds the whole attempt, even on a silent socket. `heartbeat` is a file
+    rewritten every few seconds with progress so an outside watchdog can tell slow from
+    stuck. Only whole lines are kept, so a cut stream still parses.
     """
     data = json.dumps(body).encode("utf-8")
     request = urllib.request.Request(url, data=data, headers=headers, method="POST")
     started = time.monotonic()
+    beat = _Heartbeat(heartbeat)
+    beat.write(force=True)
     try:
         response = urllib.request.urlopen(request, timeout=timeout)
     except urllib.error.HTTPError as error:
@@ -267,31 +295,108 @@ def stream_post(
     lines: list[bytes] = []
     cut = False
     sock = _response_socket(response)
-    with response:
-        while True:
-            if deadline is not None:
-                remaining = deadline - (time.monotonic() - started)
-                if remaining <= 0:
-                    cut = True
-                    break
-                # Clamp each read to the time left so a silent socket cannot outlive the
-                # deadline; `timeout` stays the idle-read limit (no bytes -> error -> retry).
+    last_progress = time.monotonic()
+    try:
+        with response:
+            while True:
+                now = time.monotonic()
+                limit = timeout
+                if deadline is not None:
+                    remaining = deadline - (now - started)
+                    if remaining <= 0:
+                        cut = True
+                        break
+                    limit = min(limit, remaining)
+                if idle_timeout is not None:
+                    idle_left = idle_timeout - (now - last_progress)
+                    if idle_left <= 0:
+                        raise ContentIdleTimeout(f"no new tokens for {idle_timeout:.0f}s")
+                    limit = min(limit, idle_left)
+                # Clamp each read to the nearest limit so a silent socket cannot outlive the
+                # deadline or the content-idle window; `timeout` stays the plain idle-read limit.
                 if sock is not None:
-                    sock.settimeout(max(0.05, min(timeout, remaining)))
-            try:
-                line = response.readline()
-            except TimeoutError:
-                if deadline is not None and time.monotonic() - started >= deadline - 0.1:
-                    cut = True
+                    sock.settimeout(max(0.05, limit))
+                try:
+                    line = response.readline()
+                except TimeoutError:
+                    now = time.monotonic()
+                    if deadline is not None and now - started >= deadline - 0.1:
+                        cut = True
+                        break
+                    if idle_timeout is not None and now - last_progress >= idle_timeout - 0.1:
+                        raise ContentIdleTimeout(f"no new tokens for {idle_timeout:.0f}s") from None
+                    raise
+                if not line:
                     break
-                raise
-            if not line:
-                break
-            if not line.endswith(b"\n"):
-                lines.append(line + b"\n")
-                break
-            lines.append(line)
+                beat.bytes += len(line)
+                if _carries_tokens(line):
+                    last_progress = time.monotonic()
+                    beat.chunks += 1
+                    beat.last_progress = time.time()
+                beat.write()
+                if not line.endswith(b"\n"):
+                    lines.append(line + b"\n")
+                    break
+                lines.append(line)
+    finally:
+        beat.write(force=True)
     return response.status, b"".join(lines).decode("utf-8", "replace"), cut
+
+
+class _Heartbeat:
+    """Progress side file: `<now> <last_token_epoch> <token_chunks> <bytes>` (epoch seconds)."""
+
+    def __init__(self, path: str | None):
+        self.path = path
+        self.bytes = 0
+        self.chunks = 0
+        self.last_progress = time.time()
+        self._written = 0.0
+
+    def write(self, force: bool = False) -> None:
+        if not self.path:
+            return
+        now = time.time()
+        if not force and now - self._written < 5:
+            return
+        self._written = now
+        try:
+            with open(self.path, "w", encoding="utf-8") as handle:
+                handle.write(f"{now:.0f} {self.last_progress:.0f} {self.chunks} {self.bytes}\n")
+        except OSError:
+            pass
+
+
+def _carries_tokens(line: bytes) -> bool:
+    """True when an SSE line delivers new generated text, tool arguments, or the end."""
+    stripped = line.strip()
+    if not stripped.startswith(b"data:"):
+        return False
+    data = stripped[5:].strip()
+    if data == b"[DONE]":
+        return True
+    try:
+        payload = json.loads(data)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return True  # unparseable payloads are scored later; do not mask them as idle
+    if not isinstance(payload, dict):
+        return True
+    choices = payload.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return isinstance(payload.get("usage"), dict)
+    choice = choices[0]
+    if choice.get("finish_reason"):
+        return True
+    delta = choice.get("delta")
+    if not isinstance(delta, dict):
+        return False
+    for name in ("content", "reasoning_content", "reasoning"):
+        value = delta.get(name)
+        if isinstance(value, str) and value:
+            return True
+        if isinstance(value, list) and value:
+            return True
+    return bool(delta.get("tool_calls"))
 
 
 def _response_socket(response):
