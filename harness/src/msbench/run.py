@@ -16,7 +16,7 @@ from pathlib import Path
 
 from msbench import __version__
 from msbench.analysis import loop_stats
-from msbench.client import USER_AGENT, Completion, clip, complete_chat
+from msbench.client import USER_AGENT, Completion, clip, complete_chat, request_headers
 from msbench.config import ConfigError, Settings, api_key, require_api
 from msbench.engine import EngineError, EngineSession, repo_root
 from msbench.progress import describe_action, duration, log
@@ -91,7 +91,7 @@ def served_models(settings: Settings, key: str) -> object:
         return None
     request = urllib.request.Request(
         settings.base.rstrip("/") + "/models",
-        headers={"Authorization": f"Bearer {key}", "User-Agent": USER_AGENT},
+        headers={k: v for k, v in request_headers(key).items() if k != "Content-Type"},
     )
     try:
         with urllib.request.urlopen(request, timeout=20) as response:
