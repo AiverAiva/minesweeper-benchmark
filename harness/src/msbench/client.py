@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import json
 import os
+import socket
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -296,6 +298,7 @@ def stream_post(
     cut = False
     sock = _response_socket(response)
     last_progress = time.monotonic()
+    resume = _ResumeWatch(sock)
     try:
         with response:
             while True:
@@ -338,9 +341,63 @@ def stream_post(
                     lines.append(line + b"\n")
                     break
                 lines.append(line)
+    except Exception:
+        if resume.jump is not None:
+            raise ConnectionResetError(
+                f"box clock jumped {resume.jump:.0f}s (VM paused/restored); stream presumed dead"
+            ) from None
+        raise
     finally:
+        resume.stop()
         beat.write(force=True)
+    if resume.jump is not None:
+        raise ConnectionResetError(
+            f"box clock jumped {resume.jump:.0f}s (VM paused/restored); stream presumed dead"
+        )
     return response.status, b"".join(lines).decode("utf-8", "replace"), cut
+
+
+class _ResumeWatch:
+    """Close the stream when the box was paused (wall clock jumps against the monotonic one).
+
+    A paused or restored VM keeps the socket object but the server side is gone, so the
+    read would otherwise sit out the full read timeout in silence. Shutting the socket
+    down makes the read return at once and the caller retries.
+    """
+
+    THRESHOLD_S = float(os.environ.get("MS_RESUME_JUMP_S", "20"))
+    INTERVAL_S = 2.0
+
+    def __init__(self, sock):
+        self.sock = sock
+        self.jump: float | None = None
+        self._done = threading.Event()
+        self._thread = None
+        if sock is not None and self.THRESHOLD_S > 0:
+            self._thread = threading.Thread(target=self._run, daemon=True)
+            self._thread.start()
+
+    @staticmethod
+    def _offset() -> float:
+        return time.time() - time.monotonic()
+
+    def _run(self) -> None:
+        base = self._offset()
+        while not self._done.wait(self.INTERVAL_S):
+            drift = self._offset() - base
+            if abs(drift) >= self.THRESHOLD_S:
+                self.jump = drift
+                try:
+                    # The plain socket call: SSLSocket.shutdown would also drop the TLS
+                    # object under the reading thread.
+                    socket.socket.shutdown(self.sock, socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                return
+            base = self._offset() if abs(drift) < 1 else base
+
+    def stop(self) -> None:
+        self._done.set()
 
 
 class _Heartbeat:

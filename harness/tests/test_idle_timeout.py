@@ -120,3 +120,33 @@ def test_idle_stream_is_retried_and_the_retry_is_scored():
     assert done.action == {"kind": "open", "at": {"row": 1, "col": 1}}
     assert "ContentIdleTimeout" in (done.attempts[0]["error"] or "")
     server.shutdown()
+
+
+def test_a_box_clock_jump_closes_the_stream_at_once(monkeypatch):
+    import msbench.client as client
+
+    def silent_after_start(wfile, n):
+        wfile.write(_chunk({"reasoning_content": "start"}))
+        wfile.flush()
+        time.sleep(6)
+
+    server, _ = _serve(silent_after_start)
+    monkeypatch.setattr(client._ResumeWatch, "INTERVAL_S", 0.1)
+    real = client._ResumeWatch._offset
+    started = time.monotonic()
+    monkeypatch.setattr(
+        client._ResumeWatch,
+        "_offset",
+        staticmethod(lambda: real() + (120 if time.monotonic() - started > 0.5 else 0)),
+    )
+    with pytest.raises(ConnectionResetError, match="clock jumped"):
+        stream_post(
+            f"http://127.0.0.1:{server.server_address[1]}/v1/chat/completions",
+            {"Content-Type": "application/json"},
+            {},
+            timeout=5.0,
+            deadline=60,
+            idle_timeout=5.0,
+        )
+    assert time.monotonic() - started < 3
+    server.shutdown()
