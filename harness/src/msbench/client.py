@@ -187,6 +187,16 @@ def complete_chat(
             _announce(report, index, max_retries, message)
             continue
         text, reasoning, action, finish_reason, input_tokens, output_tokens, reasoning_tokens, total_tokens = parsed
+        if post is None and finish_reason is None and output_tokens is None:
+            # The stream closed with no finish_reason and no usage chunk: the server
+            # dropped the connection mid-generation. Retry instead of scoring a cut reply.
+            message = f"stream ended early (no finish_reason, {len(reasoning)} reasoning chars)"
+            attempts.append(
+                _attempt(index, http_status=status, latency_ms=latency_ms, error=message)
+            )
+            last_error = message
+            _announce(report, index, max_retries, message)
+            continue
         attempts.append(
             _attempt(
                 index,
