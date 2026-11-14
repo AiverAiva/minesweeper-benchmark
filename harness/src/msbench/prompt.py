@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 
 # Frozen model-facing prefix. The board text is appended per turn.
 # PROMPT_SHA256 covers this prefix only, so a board change does not look like a prompt change.
@@ -51,6 +52,23 @@ BOARD_NOTE = {
     "coords": "The board is listed cell by cell as (row,col): glyph, row by row from the top-left cell.\n\n",
 }
 
+# Opt-in: MS_COORD_SPACE=1 writes coords-format cells as "(r, c): glyph" (space after the comma)
+# and the coords note as "(row, col): glyph". Added 2026-11-14 because an upstream Cloudflare WAF
+# rule challenges prompts with many "(r,cc):" lines (two-digit coords, no space). Off by default:
+# without it every prompt is byte-identical to before.
+COORD_SPACE_NOTE = "The board is listed cell by cell as (row, col): glyph, row by row from the top-left cell.\n\n"
+
+
+def coord_space() -> bool:
+    return os.environ.get("MS_COORD_SPACE", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _board_note(board_format: str) -> str:
+    if board_format == "coords" and coord_space():
+        return COORD_SPACE_NOTE
+    return BOARD_NOTE[board_format]
+
+
 # Bump when the board rewrite below changes what the model sees.
 RENDERER_REVISION = 1
 
@@ -64,35 +82,42 @@ def render_prompt(board_text: str, version: str = "v0", board_format: str = "tab
         return PREFIX + board_text
     if version == "v0":
         return PREFIX + render_board(board_text, board_format, column_header=False)
-    return PREFIX_V1 + BOARD_NOTE[board_format] + render_board(board_text, board_format, column_header=True)
+    return PREFIX_V1 + _board_note(board_format) + render_board(board_text, board_format, column_header=True)
 
 
 def prompt_prefix(version: str, board_format: str) -> str:
     _check(version, board_format)
     if version == "v0":
         return PREFIX
-    return PREFIX_V1 + BOARD_NOTE[board_format]
+    return PREFIX_V1 + _board_note(board_format)
 
 
 def prompt_config(version: str = "v0", board_format: str = "table") -> dict:
     prefix = prompt_prefix(version, board_format)
+    fields = {
+        "version": version,
+        "board_format": board_format,
+        "prefix": prefix,
+        "renderer_revision": RENDERER_REVISION,
+        "column_header": version != "v0",
+    }
+    spaced = board_format == "coords" and coord_space()
+    if spaced:
+        fields["coord_space"] = True
     blob = json.dumps(
-        {
-            "version": version,
-            "board_format": board_format,
-            "prefix": prefix,
-            "renderer_revision": RENDERER_REVISION,
-            "column_header": version != "v0",
-        },
+        fields,
         sort_keys=True,
         ensure_ascii=False,
     )
-    return {
+    config = {
         "prompt_version": version,
         "board_format": board_format,
         "prompt_sha256": hashlib.sha256(prefix.encode("utf-8")).hexdigest(),
         "config_sha256": hashlib.sha256(blob.encode("utf-8")).hexdigest(),
     }
+    if spaced:
+        config["coord_space"] = True
+    return config
 
 
 def split_board(board_text: str) -> tuple[list[str], list[tuple[str, str]]]:
@@ -125,9 +150,10 @@ def render_board(board_text: str, board_format: str, *, column_header: bool) -> 
             out.append(pad + "".join(str(col % 10) for col in range(1, cols + 1)))
         out.extend(f"{label}  {cells}" for label, cells in rows)
     else:
+        sep = ", " if coord_space() else ","
         for row_index, (_label, cells) in enumerate(rows, start=1):
             for col_index, glyph in enumerate(cells, start=1):
-                out.append(f"({row_index},{col_index}): {glyph}")
+                out.append(f"({row_index}{sep}{col_index}): {glyph}")
     return "\n".join(out) + "\n"
 
 
