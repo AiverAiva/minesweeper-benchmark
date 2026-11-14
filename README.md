@@ -139,10 +139,16 @@ On the board before the move, yellow is a forced open, red is a forced flag, and
 | `MS_DEADLINE` | `2700` | Wall-clock seconds per attempt; the stream is cut and the step is labeled `deadline`. `0` disables. Also `--deadline`. |
 | `MS_EXTRA_BODY` | | JSON object merged into every request (provider switches such as `chat_template_kwargs`). Also `--extra-body`. |
 | `MS_WORKERS` | `1` | Parallel requests, one engine session each. Log order matches a serial run. Also `--workers`. |
+| `MS_IDLE_TIMEOUT` | `300` | Abort and retry an attempt when no reasoning, content, or tool tokens arrive for this many seconds; `0` disables. Also `--idle-timeout`. |
+| `MS_COORD_SPACE` | | `1` writes coords cells as `(r, c): glyph`. Some upstream WAF rules challenge the default `(r,c):` form. Off by default, so prompts stay byte-identical. |
+| `MS_HEARTBEAT` | | File touched while a stream makes progress, for external watchdogs. |
+| `MS_RESUME_JUMP_S` | `20` | A wall-clock jump this large during a stream (the machine was paused or restored) drops the stream at once and retries. |
+| `MS_EXTRA_HEADERS` | | JSON object of extra request headers. Never put secrets here. |
+| `MS_GROK_AUTH_JSON` | | Path to a Grok CLI `auth.json`; its session token replaces `MS_API_KEY` and is re-read on every attempt. |
 
 Each run also writes `{log}.meta.json`: model, `/models` reply, sampling, `max_tokens`, deadline, extra body, prompt hashes, git SHA, and fixtures. With workers > 1, `{log}.partial.jsonl` holds records in completion order until the run ends.
 
-Labels added on this branch: `truncated` (finish_reason=length, no call), `deadline` (wall clock cut the stream), `rescued` (exactly one move written as JSON in the reply text; applied, its own label kept in `rescued_label`, excluded from the score), and `misflag` (flag on a proven-safe hidden cell; counted with lucky in the reasoning-rate denominator). A multi-step stall now ends with `stop_reason: stall`, and progress means reaching a board not seen earlier in the episode, so flag/unflag oscillation stalls. `reasoning_loop` on each record is analysis only.
+Labels for replies without a valid tool call: `truncated` (finish_reason=length), `deadline` (wall clock cut the stream), `rescued` (exactly one move written as JSON in the reply text; applied, its own label kept in `rescued_label`, excluded from the live score), and `format`. `rescore` keeps `truncated` and `deadline` as logged and replays a `rescued` move, printing the label the move itself earns. A multi-step stall now ends with `stop_reason: stall`, and progress means reaching a board not seen earlier in the episode, so flag/unflag oscillation stalls. `reasoning_loop` on each record is analysis only.
 
 ## Board and actions
 
