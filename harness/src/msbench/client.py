@@ -115,11 +115,6 @@ def complete_chat(
     sender = urllib_post if post is None else post
     pause = time.sleep if sleep is None else sleep
     url = chat_url(base)
-    headers = {
-        "Authorization": f"Bearer {key}",
-        "Content-Type": "application/json",
-        "User-Agent": USER_AGENT,
-    }
     body = build_body(
         prompt=prompt,
         model=model,
@@ -135,6 +130,8 @@ def complete_chat(
             pause(backoff_seconds(index))
         started = time.perf_counter()
         cut = False
+        # Built per attempt so a session token refreshed on disk (MS_GROK_AUTH_JSON) is picked up.
+        headers = request_headers(key)
         try:
             if post is None:
                 status, raw, cut = stream_post(
@@ -232,6 +229,41 @@ def complete_chat(
             finish_reason=finish_reason,
         )
     return Completion(text="", attempts=attempts, transport_error=last_error)
+
+
+def request_headers(key: str) -> dict:
+    """Auth + content headers for one request.
+
+    Opt-in extras (unset = unchanged behaviour for every other run):
+    MS_GROK_AUTH_JSON  path to a Grok CLI auth.json; its session token replaces `key`
+                       and is re-read on every attempt (the CLI refreshes it on disk).
+    MS_EXTRA_HEADERS   JSON object of extra request headers (e.g. Grok cli-chat-proxy
+                       routing/version headers). Never put secrets here.
+    """
+    auth_json = os.environ.get("MS_GROK_AUTH_JSON")
+    if auth_json:
+        key = _grok_session_token(auth_json) or ""  # never fall back to another provider key
+    headers = {
+        "Authorization": f"Bearer {key}",
+        "Content-Type": "application/json",
+        "User-Agent": USER_AGENT,
+    }
+    extra = os.environ.get("MS_EXTRA_HEADERS")
+    if extra:
+        headers.update({str(k): str(v) for k, v in json.loads(extra).items()})
+    return headers
+
+
+def _grok_session_token(path: str) -> str | None:
+    try:
+        with open(os.path.expanduser(path), encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    for entry in data.values() if isinstance(data, dict) else []:
+        if isinstance(entry, dict) and entry.get("key"):
+            return str(entry["key"])
+    return None
 
 
 def build_body(
