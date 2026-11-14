@@ -58,6 +58,8 @@ class Completion:
     transport_error: str | None = None
     action: dict | None = None
     reasoning: str = ""
+    finish_reason: str | None = None
+    deadline: bool = False
 
 
 def chat_url(base: str) -> str:
@@ -89,11 +91,21 @@ def complete_chat(
     temperature: float = 0,
     max_retries: int = 2,
     timeout: float = 120,
+    max_tokens: int | None = None,
+    deadline: float | None = None,
+    extra_body: dict | None = None,
+    include_usage: bool = True,
     post=None,
     sleep=None,
     report=None,
 ) -> Completion:
-    """Send one completion. `report` narrates every retry to the caller."""
+    """Send one completion. `report` narrates every retry to the caller.
+
+    `max_tokens` caps output (reasoning included on most servers). `deadline` is a
+    wall-clock limit in seconds for one attempt: the stream is cut there, the
+    partial reply is kept, and the completion is marked `deadline` (not retried).
+    `extra_body` is merged into the request last, for provider switches.
+    """
     sender = urllib_post if post is None else post
     pause = time.sleep if sleep is None else sleep
     url = chat_url(base)
@@ -102,24 +114,26 @@ def complete_chat(
         "Content-Type": "application/json",
         "User-Agent": USER_AGENT,
     }
-    # This gateway counts reasoning against max_tokens, so the request leaves it unset.
-    # Streaming keeps bytes flowing on long generations; proxies time out idle waits.
-    body = {
-        "model": model,
-        "temperature": temperature,
-        "messages": [{"role": "user", "content": prompt}],
-        "tools": [MOVE_TOOL],
-        "tool_choice": TOOL_CHOICE,
-        "stream": True,
-    }
+    body = build_body(
+        prompt=prompt,
+        model=model,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        extra_body=extra_body,
+        include_usage=include_usage,
+    )
     attempts: list[dict] = []
     last_error = "transport"
     for index in range(max_retries + 1):
         if index:
             pause(backoff_seconds(index))
         started = time.perf_counter()
+        cut = False
         try:
-            status, raw = sender(url, headers, body, timeout)
+            if post is None:
+                status, raw, cut = stream_post(url, headers, body, timeout, deadline)
+            else:
+                status, raw = sender(url, headers, body, timeout)
         except Exception as error:
             message = clip(f"{type(error).__name__}: {error}")
             attempts.append(_attempt(index, latency_ms=_elapsed(started), error=message))
@@ -138,6 +152,32 @@ def complete_chat(
                 continue
             raise FatalApiError(status, message, attempts)
         parsed = _parse_success(raw)
+        if cut:
+            if parsed is None:
+                parsed = ("", "", None, None, None, None, None, None)
+            text, reasoning, action, _finish, input_tokens, output_tokens, reasoning_tokens, total_tokens = parsed
+            attempts.append(
+                _attempt(
+                    index,
+                    http_status=status,
+                    latency_ms=latency_ms,
+                    finish_reason="deadline",
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
+                    reasoning_tokens=reasoning_tokens,
+                    total_tokens=total_tokens,
+                    error=f"wall-clock deadline {deadline}s",
+                )
+            )
+            return Completion(
+                text=text,
+                attempts=attempts,
+                transport_error=None,
+                action=None,
+                reasoning=reasoning,
+                finish_reason="deadline",
+                deadline=True,
+            )
         if parsed is None:
             message = clip(f"unreadable response: {raw}")
             attempts.append(
@@ -159,8 +199,75 @@ def complete_chat(
                 total_tokens=total_tokens,
             )
         )
-        return Completion(text=text, attempts=attempts, transport_error=None, action=action, reasoning=reasoning)
+        return Completion(
+            text=text,
+            attempts=attempts,
+            transport_error=None,
+            action=action,
+            reasoning=reasoning,
+            finish_reason=finish_reason,
+        )
     return Completion(text="", attempts=attempts, transport_error=last_error)
+
+
+def build_body(
+    *,
+    prompt: str,
+    model: str,
+    temperature: float,
+    max_tokens: int | None = None,
+    extra_body: dict | None = None,
+    include_usage: bool = True,
+) -> dict:
+    # Streaming keeps bytes flowing on long generations; proxies time out idle waits.
+    # Without stream_options.include_usage some servers (vLLM behind LiteLLM) send no usage.
+    body = {
+        "model": model,
+        "temperature": temperature,
+        "messages": [{"role": "user", "content": prompt}],
+        "tools": [MOVE_TOOL],
+        "tool_choice": TOOL_CHOICE,
+        "stream": True,
+    }
+    if include_usage:
+        body["stream_options"] = {"include_usage": True}
+    if max_tokens:
+        body["max_tokens"] = int(max_tokens)
+    if extra_body:
+        body.update(extra_body)
+    return body
+
+
+def stream_post(
+    url: str, headers: dict, body: dict, timeout: float, deadline: float | None
+) -> tuple[int, str, bool]:
+    """POST and read the SSE body line by line. Returns (status, text, deadline_hit).
+
+    `timeout` is the socket timeout for each read; `deadline` bounds the whole attempt.
+    Only whole lines are kept, so a cut stream still parses.
+    """
+    data = json.dumps(body).encode("utf-8")
+    request = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    started = time.monotonic()
+    try:
+        response = urllib.request.urlopen(request, timeout=timeout)
+    except urllib.error.HTTPError as error:
+        return error.code, error.read().decode("utf-8", "replace"), False
+    lines: list[bytes] = []
+    cut = False
+    with response:
+        while True:
+            if deadline is not None and time.monotonic() - started > deadline:
+                cut = True
+                break
+            line = response.readline()
+            if not line:
+                break
+            if not line.endswith(b"\n"):
+                lines.append(line + b"\n")
+                break
+            lines.append(line)
+    return response.status, b"".join(lines).decode("utf-8", "replace"), cut
 
 
 def urllib_post(url: str, headers: dict, body: dict, timeout: float) -> tuple[int, str]:
@@ -260,6 +367,8 @@ def _parse_sse(
         saw_chunk = True
         content = as_text(delta.get("content"))
         thought = as_text(delta.get("reasoning_content"))
+        if thought == "" and isinstance(delta.get("reasoning"), (str, list)):
+            thought = as_text(delta.get("reasoning"))
         if content is None or thought is None:
             return None
         texts.append(content)
@@ -365,7 +474,13 @@ def message_text(message: dict) -> str | None:
 
 
 def reasoning_text(message: dict) -> str | None:
-    return as_text(message.get("reasoning_content"))
+    """reasoning_content (vLLM, DeepSeek) or reasoning (OpenRouter, newer vLLM)."""
+    found = as_text(message.get("reasoning_content"))
+    if found == "":
+        other = message.get("reasoning")
+        if isinstance(other, (str, list)):
+            return as_text(other)
+    return found
 
 
 def as_text(value) -> str | None:

@@ -173,7 +173,20 @@ def _requests(records: list[dict]) -> dict:
         "format": len(format_records),
         "length_and_format": len(both),
         "body": len(body),
+        "loops": sum(1 for record in body if (record.get("reasoning_loop") or {}).get("loop")),
+        "rescued": _counts_of(record.get("rescued_label") for record in body if record.get("label") == "rescued"),
+        "output_mean": _mean(outputs),
+        "latency_mean": _mean(
+            [_last(record)["latency_ms"] for record in body if isinstance(_last(record).get("latency_ms"), (int, float))]
+        ),
     }
+
+
+def _counts_of(values) -> dict[str, int]:
+    found: dict[str, int] = {}
+    for value in values:
+        found[str(value)] = found.get(str(value), 0) + 1
+    return found
 
 
 def _episode_costs(records: list[dict]) -> dict:
@@ -526,6 +539,13 @@ def _render_requests(block: dict) -> list[str]:
         f"format failures among them {block['length_and_format']}  "
         f"format failures total {block['format']}"
     )
+    lines.append(
+        f"  output tokens mean {_num(block.get('output_mean'), 0)}  latency mean "
+        f"{_num((block.get('latency_mean') or 0) / 1000 if block.get('latency_mean') is not None else None, 1)}s  "
+        f"reasoning loops {block.get('loops', 0)}/{block['body']}"
+    )
+    if block.get("rescued"):
+        lines.append("  rescued moves by own label  " + "  ".join(f"{k} {v}" for k, v in sorted(block["rescued"].items())))
     return lines
 
 

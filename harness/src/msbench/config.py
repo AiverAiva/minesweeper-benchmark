@@ -6,13 +6,19 @@ environment stays as it is. The API key is MS_API_KEY in that file, never a flag
 
 from __future__ import annotations
 
+import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 
 class ConfigError(RuntimeError):
     pass
+
+
+# Per-step output cap (reasoning included) and wall-clock limit per attempt.
+DEFAULT_MAX_TOKENS = 131072
+DEFAULT_DEADLINE = 2700.0
 
 
 @dataclass(frozen=True)
@@ -26,6 +32,12 @@ class Settings:
     timeout: float
     track: str
     binary: str | None
+    max_tokens: int | None = DEFAULT_MAX_TOKENS
+    deadline: float | None = DEFAULT_DEADLINE
+    extra_body: dict = field(default_factory=dict)
+    prompt_version: str = "v0"
+    board_format: str = "table"
+    workers: int = 1
 
 
 def project_dir() -> Path:
@@ -94,6 +106,30 @@ def load_settings(args) -> Settings:
     if timeout <= 0:
         raise ConfigError("timeout must be > 0")
     base = _text(args, "base", "MS_API_BASE", "")
+    max_tokens = _int(args, "max_tokens", "MS_MAX_TOKENS", DEFAULT_MAX_TOKENS)
+    if max_tokens < 0:
+        raise ConfigError("max_tokens must be >= 0 (0 leaves it unset)")
+    deadline = _float(args, "deadline", "MS_DEADLINE", DEFAULT_DEADLINE)
+    if deadline < 0:
+        raise ConfigError("deadline must be >= 0 (0 disables it)")
+    workers = _int(args, "workers", "MS_WORKERS", 1)
+    if workers < 1:
+        raise ConfigError("workers must be at least 1")
+    raw_extra = _text(args, "extra_body", "MS_EXTRA_BODY", "")
+    try:
+        extra_body = json.loads(raw_extra) if raw_extra.strip() else {}
+    except json.JSONDecodeError as error:
+        raise ConfigError(f"MS_EXTRA_BODY must be a JSON object: {error}") from error
+    if not isinstance(extra_body, dict):
+        raise ConfigError("MS_EXTRA_BODY must be a JSON object")
+    prompt_version = _text(args, "prompt_version", "MS_PROMPT_VERSION", "v0")
+    board_format = _text(args, "board_format", "MS_BOARD_FORMAT", "table")
+    from msbench.prompt import BOARD_FORMATS, PROMPT_VERSIONS
+
+    if prompt_version not in PROMPT_VERSIONS:
+        raise ConfigError(f"prompt version must be one of {', '.join(PROMPT_VERSIONS)}")
+    if board_format not in BOARD_FORMATS:
+        raise ConfigError(f"board format must be one of {', '.join(BOARD_FORMATS)}")
     return Settings(
         base=base.rstrip("/"),
         model=_text(args, "model", "MS_MODEL", ""),
@@ -104,6 +140,12 @@ def load_settings(args) -> Settings:
         timeout=timeout,
         track=_text(args, "track", "MS_TRACK", "adhoc"),
         binary=_optional_text(args, "binary", "MSENGINE"),
+        max_tokens=max_tokens or None,
+        deadline=deadline or None,
+        extra_body=extra_body,
+        prompt_version=prompt_version,
+        board_format=board_format,
+        workers=workers,
     )
 
 

@@ -28,8 +28,10 @@ def main(argv: list[str] | None = None) -> int:
             "Settings live in harness/.env; see harness/.env.example.\n"
             "MS_API_BASE is an API root ending in /v1. MS_MODEL is the model id. MS_API_KEY is the key.\n"
             "A variable already set in the environment wins over the file.\n"
-            "MS_PROTOCOL is only recorded (instruct or thinking), default instruct.\n"
-            "Requests stream with no token cap; the model decides when to stop, and usage is taken from the response total.\n"
+            "MS_PROTOCOL is only recorded (instruct or thinking), default instruct. Provider switches go in MS_EXTRA_BODY.\n"
+            "Requests stream with stream_options.include_usage. MS_MAX_TOKENS caps output (default 131072, 0 = unset);\n"
+            "MS_DEADLINE is a wall-clock limit per attempt in seconds (default 2700, 0 = none).\n"
+            "MS_PROMPT_VERSION v0|v1 and MS_BOARD_FORMAT table|coords pick the prompt; MS_WORKERS runs items in parallel.\n"
             "Board paths resolve against the current directory. Run from the repo root with uv run --project harness msbench <command>."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -57,6 +59,12 @@ def main(argv: list[str] | None = None) -> int:
     shared.add_argument("--timeout", type=float, default=None)
     shared.add_argument("--track", default=None)
     shared.add_argument("--binary", default=None)
+    shared.add_argument("--max-tokens", dest="max_tokens", type=int, default=None, help="output cap per request; 0 leaves it unset")
+    shared.add_argument("--deadline", type=float, default=None, help="wall-clock seconds per attempt; 0 disables")
+    shared.add_argument("--extra-body", dest="extra_body", default=None, help="JSON object merged into each request")
+    shared.add_argument("--prompt-version", dest="prompt_version", choices=["v0", "v1"], default=None)
+    shared.add_argument("--board-format", dest="board_format", choices=["table", "coords"], default=None)
+    shared.add_argument("--workers", type=int, default=None, help="parallel requests, one engine session each")
 
     sub.add_parser("one-step", parents=[shared], help="ask once at every position along the gold path")
     sub.add_parser("multi-step", parents=[shared], help="play from the opening until the first non-forced move")
@@ -83,6 +91,9 @@ def main(argv: list[str] | None = None) -> int:
     cont.add_argument("--timeout", type=float, default=None)
     cont.add_argument("--track", default=None)
     cont.add_argument("--binary", default=None)
+    cont.add_argument("--max-tokens", dest="max_tokens", type=int, default=None)
+    cont.add_argument("--deadline", type=float, default=None)
+    cont.add_argument("--extra-body", dest="extra_body", default=None)
 
     summary = sub.add_parser("summary", help="summarize JSONL records")
     summary.add_argument("logs", nargs="+")

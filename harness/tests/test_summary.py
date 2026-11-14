@@ -132,6 +132,9 @@ def test_multi_step_clear_rate_and_prefix_skip_transport():
         "mine": 0,
         "misflag": 0,
         "illegal": 0,
+        "rescued": 0,
+        "truncated": 0,
+        "deadline": 0,
         "format": 0,
     }
 

@@ -133,6 +133,16 @@ On the board before the move, yellow is a forced open, red is a forced flag, and
 | `MS_TIMEOUT` | `120` | Per-request timeout in seconds. Also `--timeout`. |
 | `MS_TRACK` | `adhoc` | Label stored on the run. Also `--track`. |
 | `MSENGINE` | | Path to the `msengine` binary. Also `--binary`. |
+| `MS_PROMPT_VERSION` | `v0` | `v0` (frozen) or `v1` (full rules, no-guess guarantee, reasoning policy, column numbers). Also `--prompt-version`. |
+| `MS_BOARD_FORMAT` | `table` | `table` or `coords` (`(r,c): glyph` for every cell). Also `--board-format`. |
+| `MS_MAX_TOKENS` | `131072` | Output cap per request, reasoning included; `0` leaves it unset. Also `--max-tokens`. |
+| `MS_DEADLINE` | `2700` | Wall-clock seconds per attempt; the stream is cut and the step is labeled `deadline`. `0` disables. Also `--deadline`. |
+| `MS_EXTRA_BODY` | | JSON object merged into every request (provider switches such as `chat_template_kwargs`). Also `--extra-body`. |
+| `MS_WORKERS` | `1` | Parallel requests, one engine session each. Log order matches a serial run. Also `--workers`. |
+
+Each run also writes `{log}.meta.json`: model, `/models` reply, sampling, `max_tokens`, deadline, extra body, prompt hashes, git SHA, and fixtures. With workers > 1, `{log}.partial.jsonl` holds records in completion order until the run ends.
+
+Labels added on this branch: `truncated` (finish_reason=length, no call), `deadline` (wall clock cut the stream), `rescued` (exactly one move written as JSON in the reply text; applied, its own label kept in `rescued_label`, excluded from the score), and `misflag` (flag on a proven-safe hidden cell; counted with lucky in the reasoning-rate denominator). A multi-step stall now ends with `stop_reason: stall`, and progress means reaching a board not seen earlier in the episode, so flag/unflag oscillation stalls. `reasoning_loop` on each record is analysis only.
 
 ## Board and actions
 

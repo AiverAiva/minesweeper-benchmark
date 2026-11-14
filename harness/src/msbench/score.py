@@ -1,18 +1,31 @@
-"""Six-way label for one model reply.
+"""Label for one model reply.
 
-Order: exactly one tool call, engine rejection, a lost game, a flag placed on
-a cell that is not a mine, an unflag of a proved mine, membership in the exact
-safe or mine set, then lucky. Removing a flag from a proved safe cell is
-supported. The tiered oracle is stored beside the label. It decides the label
-only when the exact judge reports enum_limit or node_limit.
+With a valid tool call the order is: engine rejection (illegal), a lost game
+(mine), a flag placed on a cell that is not a mine (misflag), an unflag of a
+proved mine (misflag), membership in the exact safe or mine set (supported),
+then lucky. Removing a flag from a proved safe cell is supported. The tiered
+oracle is stored beside the label. It decides the label only when the exact
+judge reports enum_limit or node_limit.
+
+Without a valid tool call (`classify_reply`) the order is: deadline (the
+wall-clock limit cut the stream), truncated (finish_reason=length), rescued
+(exactly one move written as JSON in the reply text), format.
+
+A rescued move is applied and its own label is kept in `rescued_label`, but the
+record is labeled `rescued` and stays out of the main score.
+
+LEGAL is the reasoning-rate denominator: supported / (supported + lucky + mine
++ misflag).
 """
 
 from __future__ import annotations
 
 from msbench.engine import EngineError, EngineSession
 
-LABELS = ("supported", "lucky", "mine", "misflag", "illegal", "format")
+LABELS = ("supported", "lucky", "mine", "misflag", "illegal", "rescued", "truncated", "deadline", "format")
 LEGAL = ("supported", "lucky", "mine", "misflag")
+# Labels whose move never reached the engine.
+NO_MOVE = ("truncated", "deadline", "format")
 
 
 class GoldError(RuntimeError):
@@ -31,6 +44,39 @@ def hidden_count(board_text: str) -> int:
 def prefetch(session: EngineSession) -> tuple[dict, dict]:
     """Oracle set and exact judge for the current board, before a model call."""
     return _forced_view(session, None), _exact_view(session, None)
+
+
+def classify_reply(
+    session: EngineSession,
+    action: dict | None,
+    judged: dict | None = None,
+    proven: dict | None = None,
+    *,
+    finish_reason: str | None = None,
+    deadline: bool = False,
+    text: str = "",
+) -> dict:
+    """Label a whole reply: tool call first, then the no-move outcomes and the text rescue."""
+    from msbench.analysis import rescue_action
+
+    judged = _forced_view(session, judged)
+    proven = _exact_view(session, proven)
+    if action is not None:
+        return classify(session, action, judged, proven)
+    outcome = classify(session, None, judged, proven)
+    if deadline:
+        outcome["label"] = "deadline"
+        return outcome
+    if finish_reason == "length":
+        outcome["label"] = "truncated"
+        return outcome
+    rescued = rescue_action(text)
+    if rescued is None:
+        return outcome
+    inner = classify(session, rescued, judged, proven)
+    inner["rescued_label"] = inner["label"]
+    inner["label"] = "rescued"
+    return inner
 
 
 def classify(

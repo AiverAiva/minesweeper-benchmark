@@ -162,7 +162,7 @@ def test_format_stalls_three_times_then_stops(session):
     assert calls["n"] == 3
     assert len(records) == 3
     assert [record["label"] for record in records] == ["format"] * 3
-    assert [record["stop_reason"] for record in records] == [None, None, "format"]
+    assert [record["stop_reason"] for record in records] == [None, None, "stall"]
     assert all(record["label"] in LABELS for record in records)
 
 
@@ -312,7 +312,7 @@ def test_finished_episodes_are_not_resumable(session, five_by_five):
 
 def test_stall_episode_is_resumable_with_a_fresh_limit(session):
     stalled = run_multi_step(session, TEXTBOOK, "textbook", META, lambda _prompt: scripted(None))
-    assert stalled[-1]["stop_reason"] == "format"
+    assert stalled[-1]["stop_reason"] == "stall"
     assert episode_is_resumable(stalled)
     assert [record["label"] for record in stalled] == ["format", "format", "format"]
 
@@ -353,7 +353,7 @@ def test_stall_count_survives_a_transport_gap(session):
     )
     assert len(new) == 1
     assert new[0]["label"] == "format"
-    assert new[0]["stop_reason"] == "format"
+    assert new[0]["stop_reason"] == "stall"
     assert new[0]["step_index"] == 2
 
 
