@@ -89,3 +89,33 @@ def test_rescore_rejects_an_unknown_label_with_no_move(tmp_path, engine_binary, 
     err = capsys.readouterr().err
     assert "step 0" in err
     assert "unrecognized label" in err
+
+
+def test_rescore_keeps_truncated_and_deadline_replies(tmp_path, engine_binary, capsys):
+    board = tmp_path / "textbook.json"
+    board.write_text(json.dumps(TEXTBOOK), encoding="utf-8")
+    log = tmp_path / "run.jsonl"
+    rows = [
+        _record("cut", None, "truncated", OPENING, None, step_index=0),
+        _record("cut", None, "deadline", OPENING, None, step_index=1),
+        _record("cut", {"kind": "open", "at": {"row": 3, "col": 1}}, "lucky", OPENING, WON, step_index=2),
+    ]
+    log.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    code = main(["rescore", str(log), "--fixture", str(board), "--binary", str(engine_binary)])
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "step 0  truncated, board unchanged" in out
+    assert "step 1  deadline, board unchanged" in out
+    assert "lucky -> supported" in out
+    assert "changed 1 of 1" in out
+
+
+def test_rescore_rejects_a_truncated_reply_that_changed_the_board(tmp_path, engine_binary, capsys):
+    board = tmp_path / "textbook.json"
+    board.write_text(json.dumps(TEXTBOOK), encoding="utf-8")
+    log = tmp_path / "run.jsonl"
+    row = _record("cut", {"kind": "open", "at": {"row": 3, "col": 1}}, "truncated", OPENING, WON)
+    log.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    code = main(["rescore", str(log), "--fixture", str(board), "--binary", str(engine_binary)])
+    assert code == 1
+    assert "'truncated' record changed the board" in capsys.readouterr().err

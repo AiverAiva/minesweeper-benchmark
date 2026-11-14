@@ -38,6 +38,7 @@ class Settings:
     prompt_version: str = "v0"
     board_format: str = "table"
     workers: int = 1
+    idle_timeout: float | None = 300.0
 
 
 def project_dir() -> Path:
@@ -112,6 +113,9 @@ def load_settings(args) -> Settings:
     deadline = _float(args, "deadline", "MS_DEADLINE", DEFAULT_DEADLINE)
     if deadline < 0:
         raise ConfigError("deadline must be >= 0 (0 disables it)")
+    idle_timeout = _float(args, "idle_timeout", "MS_IDLE_TIMEOUT", 300.0)
+    if idle_timeout < 0:
+        raise ConfigError("idle_timeout must be >= 0 (0 disables it)")
     workers = _int(args, "workers", "MS_WORKERS", 1)
     if workers < 1:
         raise ConfigError("workers must be at least 1")
@@ -146,6 +150,7 @@ def load_settings(args) -> Settings:
         prompt_version=prompt_version,
         board_format=board_format,
         workers=workers,
+        idle_timeout=idle_timeout or None,
     )
 
 

@@ -130,6 +130,7 @@ def run_metadata(meta: RunMeta, settings: Settings, mode: str, paths: list[Path]
         "max_tokens": meta.max_tokens,
         "deadline_s": meta.deadline,
         "timeout_s": settings.timeout,
+        "idle_timeout_s": settings.idle_timeout,
         "max_retries": settings.max_retries,
         "extra_body": meta.extra_body,
         "stream_options": {"include_usage": True},
@@ -1015,6 +1016,7 @@ def _http_complete(settings: Settings, key: str):
             timeout=settings.timeout,
             max_tokens=settings.max_tokens,
             deadline=settings.deadline,
+            idle_timeout=settings.idle_timeout,
             extra_body=settings.extra_body,
             report=log,
         )
