@@ -5,6 +5,11 @@ one-step record is restored from the gold prefix of the same length. After
 every replayed step the board is compared with the log. An unrecognized
 label is applied when the record shows that a move landed; otherwise rescore
 stops instead of letting the replay drift.
+
+Pilot labels: `truncated` and `deadline` replies never reached the engine, so
+they are kept as they are once the board is shown to be unchanged. A `rescued`
+move (one move written as JSON in the reply text) is replayed like an
+unrecognized label, so rescore reports the label the move itself earns.
 """
 
 from __future__ import annotations
@@ -17,6 +22,10 @@ from msbench.score import LABELS, LEGAL, classify
 from msbench.summary import active_steps, load_jsonl
 
 _COUNTED = ("supported", "lucky", "mine", "misflag", "illegal")
+# Labels for replies that produced no move; kept as logged.
+_KEPT = ("truncated", "deadline")
+# Labels whose move is replayed and relabeled by the move alone.
+_REPLAYED = ("rescued",)
 
 
 def rescore_logs(paths: list[Path], hints: list[Path], binary: str | Path | None) -> str:
@@ -94,7 +103,9 @@ def _replay_step(session, path: Path, record: dict, before: str) -> dict:
     label = record.get("label")
     if label is None:
         return _unlabeled(path, record, before)
-    if label not in LABELS:
+    if label in _KEPT:
+        return _unlabeled(path, record, before, reason=f"{label}, board unchanged")
+    if label not in LABELS or label in _REPLAYED:
         return _unknown(session, path, record, before)
     outcome = classify(session, record.get("action"))
     after = outcome.get("text_after") or before
@@ -102,18 +113,19 @@ def _replay_step(session, path: Path, record: dict, before: str) -> dict:
     return _row(record, outcome, after)
 
 
-def _unlabeled(path: Path, record: dict, before: str) -> dict:
+def _unlabeled(path: Path, record: dict, before: str, reason: str = "unlabeled, board unchanged") -> dict:
     index = record.get("step_index")
+    what = "unlabeled" if record.get("label") is None else f"{record.get('label')!r}"
     if _move_landed(record):
         raise EngineError(
             "replay",
-            f"{path} step {index}: unlabeled record changed the board",
+            f"{path} step {index}: {what} record changed the board",
         )
     board = record.get("board_text")
     if not _has_board(board):
         raise EngineError(
             "replay",
-            f"{path} step {index}: unlabeled record has no board_text to compare",
+            f"{path} step {index}: {what} record has no board_text to compare",
         )
     if before != board:
         raise EngineError(
@@ -122,7 +134,7 @@ def _unlabeled(path: Path, record: dict, before: str) -> dict:
         )
     return {
         "skip": True,
-        "text": f"{_step_label(record)}  unlabeled, board unchanged",
+        "text": f"{_step_label(record)}  {reason}",
         "board": before,
     }
 
