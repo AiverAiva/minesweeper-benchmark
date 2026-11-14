@@ -253,7 +253,8 @@ def stream_post(
 ) -> tuple[int, str, bool]:
     """POST and read the SSE body line by line. Returns (status, text, deadline_hit).
 
-    `timeout` is the socket timeout for each read; `deadline` bounds the whole attempt.
+    `timeout` is the idle-read timeout: a read that gets no bytes for that long raises
+    (and the caller retries). `deadline` bounds the whole attempt, even on a silent socket.
     Only whole lines are kept, so a cut stream still parses.
     """
     data = json.dumps(body).encode("utf-8")
@@ -265,12 +266,25 @@ def stream_post(
         return error.code, error.read().decode("utf-8", "replace"), False
     lines: list[bytes] = []
     cut = False
+    sock = _response_socket(response)
     with response:
         while True:
-            if deadline is not None and time.monotonic() - started > deadline:
-                cut = True
-                break
-            line = response.readline()
+            if deadline is not None:
+                remaining = deadline - (time.monotonic() - started)
+                if remaining <= 0:
+                    cut = True
+                    break
+                # Clamp each read to the time left so a silent socket cannot outlive the
+                # deadline; `timeout` stays the idle-read limit (no bytes -> error -> retry).
+                if sock is not None:
+                    sock.settimeout(max(0.05, min(timeout, remaining)))
+            try:
+                line = response.readline()
+            except TimeoutError:
+                if deadline is not None and time.monotonic() - started >= deadline - 0.1:
+                    cut = True
+                    break
+                raise
             if not line:
                 break
             if not line.endswith(b"\n"):
@@ -278,6 +292,13 @@ def stream_post(
                 break
             lines.append(line)
     return response.status, b"".join(lines).decode("utf-8", "replace"), cut
+
+
+def _response_socket(response):
+    """The socket under an http.client response, or None if the layout is unknown."""
+    raw = getattr(getattr(response, "fp", None), "raw", None)
+    sock = getattr(raw, "_sock", None)
+    return sock if hasattr(sock, "settimeout") else None
 
 
 def urllib_post(url: str, headers: dict, body: dict, timeout: float) -> tuple[int, str]:
