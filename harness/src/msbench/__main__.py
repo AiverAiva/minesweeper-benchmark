@@ -102,7 +102,7 @@ def main(argv: list[str] | None = None) -> int:
 
     rescore = sub.add_parser(
         "rescore",
-        help="relabel a JSONL log with the exact mine-count rules, without calling a model",
+        help="relabel a JSONL log with the SAT step judge, without calling a model",
     )
     rescore.add_argument("logs", nargs="+", metavar="run.jsonl")
     rescore.add_argument(

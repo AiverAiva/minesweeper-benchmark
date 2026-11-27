@@ -606,83 +606,87 @@ def ask(
 ) -> dict:
     prompt = render_prompt(board_text, meta.prompt_version, meta.board_format)
     config = prompt_config(meta.prompt_version, meta.board_format)
-    # Judge the board (oracle tiers and the exact judge) before the model call so a
-    # slow or failing judge never wastes a paid completion.
-    judged, proven = prefetch(session)
-    completion: Completion = complete(prompt)
-    exact_status = proven.get("exact_status") or "ok"
-    exact_actions = proven.get("actions") or []
-    open_source = exact_actions if exact_status == "ok" else (judged.get("actions") or [])
-    record = {
-        "schema": 1,
-        "run_id": meta.run_id,
-        "model": meta.model,
-        "protocol": meta.protocol,
-        "track": meta.track,
-        "temperature": meta.temperature,
-        "item_id": item_id,
-        "episode_id": episode_id,
-        "fixture": fixture_name,
-        "seed": fixture.get("seed"),
-        "rows": fixture.get("rows"),
-        "cols": fixture.get("cols"),
-        "mines_total": fixture.get("mines_total"),
-        "bbbv": fixture.get("bbbv"),
-        "position_tier": position_tier,
-        "step_index": step_index,
-        "sample_index": sample_index,
-        "mode": mode,
-        "prompt_version": meta.prompt_version,
-        "board_format": meta.board_format,
-        "prompt_sha256": config["prompt_sha256"],
-        "prompt_config_sha256": config["config_sha256"],
-        "prompt_text_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
-        "max_tokens": meta.max_tokens,
-        "deadline_s": meta.deadline,
-        "extra_body": meta.extra_body or None,
-        "git_sha": meta.git_sha,
-        "board_text": board_text,
-        "response_text": completion.text,
-        "reasoning_text": completion.reasoning,
-        "label": None,
-        "rescued_label": None,
-        "finish_reason": getattr(completion, "finish_reason", None),
-        "deadline": bool(getattr(completion, "deadline", False)),
-        "reasoning_loop": loop_stats(completion.reasoning or ""),
-        "action": None,
-        "forced_tier": judged.get("tier"),
-        "forced_actions": judged.get("actions"),
-        "forced_count": len(judged.get("actions") or []),
-        "forced_open_count": sum(
-            1 for action in judged.get("actions") or [] if action.get("kind") == "open"
-        ),
-        "exact_status": exact_status,
-        "exact_actions": exact_actions,
-        "exact_open_count": sum(1 for action in open_source if action.get("kind") == "open"),
-        "hidden_count": hidden_count(board_text),
-        "status_after": None,
-        "text_after": None,
-        "stop_reason": None,
-        "detail": None,
-        "transport_error": completion.transport_error,
-        "attempts": completion.attempts,
-    }
-    if position_tier is None:
-        record["position_tier"] = record["forced_tier"]
-    if completion.transport_error:
-        return record
-    record.update(
-        classify_reply(
-            session,
-            completion.action,
-            judged,
-            proven,
-            finish_reason=getattr(completion, "finish_reason", None),
-            deadline=bool(getattr(completion, "deadline", False)),
-            text=completion.text or "",
+    # Judge the board with SAT before the model call so a slow or failing judge
+    # never wastes a paid completion. The generation oracle is only recorded as
+    # a description of the position.
+    judged, proven, judge = prefetch(session, board_text)
+    try:
+        completion: Completion = complete(prompt)
+        sat_actions = proven.get("sat_actions") or []
+        record = {
+            "schema": 1,
+            "run_id": meta.run_id,
+            "model": meta.model,
+            "protocol": meta.protocol,
+            "track": meta.track,
+            "temperature": meta.temperature,
+            "item_id": item_id,
+            "episode_id": episode_id,
+            "fixture": fixture_name,
+            "seed": fixture.get("seed"),
+            "rows": fixture.get("rows"),
+            "cols": fixture.get("cols"),
+            "mines_total": fixture.get("mines_total"),
+            "bbbv": fixture.get("bbbv"),
+            "position_tier": position_tier,
+            "step_index": step_index,
+            "sample_index": sample_index,
+            "mode": mode,
+            "prompt_version": meta.prompt_version,
+            "board_format": meta.board_format,
+            "prompt_sha256": config["prompt_sha256"],
+            "prompt_config_sha256": config["config_sha256"],
+            "prompt_text_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
+            "max_tokens": meta.max_tokens,
+            "deadline_s": meta.deadline,
+            "extra_body": meta.extra_body or None,
+            "git_sha": meta.git_sha,
+            "board_text": board_text,
+            "response_text": completion.text,
+            "reasoning_text": completion.reasoning,
+            "label": None,
+            "rescued_label": None,
+            "finish_reason": getattr(completion, "finish_reason", None),
+            "deadline": bool(getattr(completion, "deadline", False)),
+            "reasoning_loop": loop_stats(completion.reasoning or ""),
+            "action": None,
+            "forced_tier": judged.get("tier"),
+            "forced_actions": judged.get("actions"),
+            "forced_count": len(judged.get("actions") or []),
+            "forced_open_count": sum(
+                1 for action in judged.get("actions") or [] if action.get("kind") == "open"
+            ),
+            "sat_status": proven.get("sat_status") or "ok",
+            "sat_actions": sat_actions,
+            "sat_open_count": proven.get("sat_open_count", sum(1 for action in sat_actions if action.get("kind") == "open")),
+            "hidden_count": hidden_count(board_text),
+            "status_after": None,
+            "text_after": None,
+            "stop_reason": None,
+            "detail": None,
+            "transport_error": completion.transport_error,
+            "attempts": completion.attempts,
+        }
+        if position_tier is None:
+            record["position_tier"] = record["forced_tier"]
+        if completion.transport_error:
+            return record
+        record.update(
+            classify_reply(
+                session,
+                completion.action,
+                judged,
+                proven,
+                judge=judge,
+                board_text=board_text,
+                finish_reason=getattr(completion, "finish_reason", None),
+                deadline=bool(getattr(completion, "deadline", False)),
+                text=completion.text or "",
+            )
         )
-    )
-    return record
+        return record
+    finally:
+        judge.close()
 
 
 def load_position(session: EngineSession, fixture: dict, prefix: list[dict]) -> tuple[str, str]:

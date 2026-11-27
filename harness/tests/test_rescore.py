@@ -42,7 +42,6 @@ def test_rescore_relabels_a_log_without_a_model(tmp_path, engine_binary, capsys)
     out = capsys.readouterr().out
     assert "open row=3 col=1  lucky -> supported" in out
     assert "flag row=3 col=1  lucky -> misflag" in out
-    assert "tier_needed=enumerate" in out
     assert "changed 2 of 2" in out
     assert "reasoning 0.000 (0/2) -> 0.500 (1/2)" in out
     assert "prompt_version=v0 board_format=grid" in out

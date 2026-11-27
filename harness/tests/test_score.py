@@ -26,7 +26,8 @@ def test_forced_call_wins(session):
     assert result["label"] == "supported"
     assert result["status_after"] == "won"
     assert result["forced_tier"] == "enumerate"
-    assert result["tier_needed"] == "enumerate"
+    assert result["sat_status"] == "ok"
+    assert result["sat_open_count"] >= 1
 
 
 def test_unforced_safe_open_is_lucky(session):
@@ -42,8 +43,10 @@ def _action_key(action: dict) -> tuple:
     return (action.get("kind"), at.get("row"), at.get("col"))
 
 
-def test_mine_count_open_is_supported_when_single_already_fired(session, engine_binary, tmp_path):
-    """Single already forced some other cell, so forced() never counted this one."""
+def test_sat_proves_an_open_the_generation_oracle_missed(session, engine_binary, tmp_path):
+    """The generation oracle stops at the first tier; SAT still proves later cells."""
+    from msbench.score import sat_view
+
     found = None
     for seed in range(1, 21):
         path = tmp_path / f"beginner-{seed}.json"
@@ -70,27 +73,23 @@ def test_mine_count_open_is_supported_when_single_already_fired(session, engine_
         session.new_fixture(fixture)
         for step in fixture["gold"]:
             forced = session.forced()
-            proven = session.exact()
-            forced_keys = {_action_key(item) for item in forced["actions"]}
-            candidate = next(
-                (
-                    action
-                    for action in proven["actions"]
-                    if action.get("kind") == "open"
-                    and action.get("tier") == "global"
-                    and _action_key(action) not in forced_keys
-                ),
-                None,
-            )
-            if forced.get("tier") == "single" and candidate is not None:
-                result = classify(
-                    session,
-                    {"kind": "open", "at": candidate["at"]},
-                    forced,
-                    proven,
+            proven, judge = sat_view(session.board_text())
+            try:
+                forced_keys = {_action_key(item) for item in forced["actions"]}
+                candidate = next(
+                    (
+                        action
+                        for action in proven["sat_actions"]
+                        if action.get("kind") == "open" and _action_key(action) not in forced_keys
+                    ),
+                    None,
                 )
+            finally:
+                judge.close()
+            if forced.get("tier") == "single" and candidate is not None:
+                result = classify(session, {"kind": "open", "at": candidate["at"]}, forced, proven)
                 assert result["label"] == "supported"
-                assert result["tier_needed"] == "global"
+                assert result["sat_status"] == "ok"
                 assert result["status_after"] != "lost"
                 found = (seed, candidate["at"])
                 break
@@ -99,14 +98,13 @@ def test_mine_count_open_is_supported_when_single_already_fired(session, engine_
                 break
         if found:
             break
-    assert found, "no beginner position had a mine-count-only safe open beside a single-cell force"
+    assert found, "no beginner position had a SAT-proved open beside a single-cell force"
 
 
 def test_flagging_a_safe_cell_is_a_misflag(session):
     session.new_fixture(TEXTBOOK)
     result = classify(session, {"kind": "flag", "at": {"row": 3, "col": 1}})
     assert result["label"] == "misflag"
-    assert result["tier_needed"] is None
     assert result["status_after"] == "playing"
 
 
@@ -114,7 +112,6 @@ def test_opening_a_mine_is_a_mine(session):
     session.new_fixture(TEXTBOOK)
     result = classify(session, {"kind": "open", "at": {"row": 1, "col": 1}})
     assert result["label"] == "mine"
-    assert result["tier_needed"] is None
     assert result["status_after"] == "lost"
 
 
@@ -124,7 +121,6 @@ def test_unflag_of_a_safe_cell_is_supported_and_a_mine_flag_is_a_misflag(session
     assert placed["label"] == "misflag"
     removed = classify(session, {"kind": "flag", "at": {"row": 3, "col": 1}})
     assert removed["label"] == "supported"
-    assert removed["tier_needed"] is None
     assert removed["status_after"] == "playing"
 
     opened = session._raw(
@@ -139,10 +135,10 @@ def test_unflag_of_a_safe_cell_is_supported_and_a_mine_flag_is_a_misflag(session
     assert opened["ok"] is True
     mine = classify(session, {"kind": "flag", "at": {"row": 1, "col": 1}})
     assert mine["label"] == "supported"
-    assert mine["tier_needed"] == "global"
     undone = classify(session, {"kind": "flag", "at": {"row": 1, "col": 1}})
-    assert undone["label"] == "misflag"
-    assert undone["tier_needed"] is None
+    # Unflag of a must-mine cell is not a proved unflag, and is not a misflag
+    # (misflag is only a flag placed on a must-safe hidden cell).
+    assert undone["label"] == "lucky"
 
 
 def test_unflag_of_an_uncertain_cell_is_lucky(session):
@@ -157,13 +153,12 @@ def test_unflag_of_an_uncertain_cell_is_lucky(session):
     )
     assert opened["ok"] is True
     placed = classify(session, {"kind": "flag", "at": {"row": 1, "col": 3}})
-    assert placed["label"] == "misflag"
+    assert placed["label"] == "lucky"
     removed = classify(session, {"kind": "flag", "at": {"row": 1, "col": 3}})
     assert removed["label"] == "lucky"
-    assert removed["tier_needed"] is None
 
 
-def test_wide_frontier_uses_the_oracle_and_does_not_crash(session):
+def test_wide_frontier_is_proved_by_sat(session):
     cols = 60
     mines = [{"row": 1, "col": col} for col in range(1, cols + 1)]
     mines += [{"row": 5, "col": col} for col in range(1, cols + 1)]
@@ -177,35 +172,11 @@ def test_wide_frontier_uses_the_oracle_and_does_not_crash(session):
         }
     )
     assert opened["ok"] is True
-    proven = session.exact()
-    judged = session.forced()
-    assert proven["exact_status"] == "enum_limit"
-    result = classify(
-        session,
-        {"kind": "flag", "at": {"row": 1, "col": 1}},
-        judged,
-        proven,
-    )
+    result = classify(session, {"kind": "flag", "at": {"row": 1, "col": 1}})
     assert result["label"] == "supported"
-    assert result["exact_status"] == "enum_limit"
-    assert result["tier_needed"] is None
-    assert result["exact_actions"] == []
-
-
-def test_node_limit_uses_the_oracle_label(session):
-    session.new_fixture(TEXTBOOK)
-    proven = session.exact(node_limit=0)
-    judged = session.forced()
-    assert proven["exact_status"] == "node_limit"
-    result = classify(
-        session,
-        {"kind": "open", "at": {"row": 3, "col": 1}},
-        judged,
-        proven,
-    )
-    assert result["label"] == "supported"
-    assert result["exact_status"] == "node_limit"
-    assert result["tier_needed"] is None
+    assert result["sat_status"] == "ok"
+    assert result["sat_open_count"] >= 0
+    assert result["status_after"] == "playing"
 
 
 def test_already_open_is_illegal_and_the_board_stays(session):

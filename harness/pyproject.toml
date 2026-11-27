@@ -3,7 +3,9 @@ name = "msbench"
 version = "0.1.0"
 description = "Text harness for the minesweeper reasoning benchmark."
 requires-python = ">=3.13"
-dependencies = []
+dependencies = [
+    "python-sat>=1.8.dev0",
+]
 
 [project.scripts]
 msbench = "msbench.__main__:main"

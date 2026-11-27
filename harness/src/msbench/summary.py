@@ -87,9 +87,6 @@ def _one_step(records: list[dict], *, draws: int, seed: int) -> dict:
             tier: _tier_slice([record for record in body if _position_tier(record) == tier])
             for tier in TIERS
         },
-        "tier_needed": _supported_tiers(body),
-        "enum_limit": _status_count(body, "enum_limit"),
-        "node_limit": _status_count(body, "node_limit"),
         "chance": _chance(body),
         "transport_rate": _ratio(len(scheduled) - len(body), len(scheduled)),
     }
@@ -102,8 +99,6 @@ def _tier_slice(records: list[dict]) -> dict:
         "n": len(records),
         "n_legal": legal,
         "reasoning": _mean(_legal_scores(records)),
-        "enum_limit": _status_count(records, "enum_limit"),
-        "node_limit": _status_count(records, "node_limit"),
     }
 
 
@@ -128,9 +123,6 @@ def _multi_step(records: list[dict], *, draws: int, seed: int) -> dict:
             tier: _tier_slice([record for record in labeled if _position_tier(record) == tier])
             for tier in TIERS
         },
-        "tier_needed": _supported_tiers(labeled),
-        "enum_limit": _status_count(labeled, "enum_limit"),
-        "node_limit": _status_count(labeled, "node_limit"),
         "clear_rate": _mean(clears),
         "clear_ci": bootstrap_mean(clears, draws=draws, seed=seed),
         "prefix_mean": _mean(prefixes),
@@ -316,24 +308,9 @@ def _position_tier(record: dict):
     return record.get("forced_tier")
 
 
-def _status_count(records: list[dict], status: str) -> int:
-    return sum(1 for record in records if record.get("exact_status") == status)
-
-
-def _supported_tiers(records: list[dict]) -> dict:
-    counts = {tier: 0 for tier in TIERS}
-    supported = 0
-    for record in records:
-        if record.get("label") != "supported":
-            continue
-        supported += 1
-        tier = record.get("tier_needed")
-        if tier in counts:
-            counts[tier] += 1
-    return {"n": supported, "counts": counts, "none": supported - sum(counts.values())}
-
-
 def _safe_opens(record: dict) -> float:
+    if "sat_open_count" in record:
+        return record.get("sat_open_count") or 0
     if "exact_open_count" in record:
         return record.get("exact_open_count") or 0
     return record.get("forced_open_count") or 0
@@ -472,15 +449,10 @@ def _render_one_step(block: dict) -> list[str]:
         lines.append(
             f"  tier {tier:<10} reasoning {_num(sliver['reasoning'])}"
             f"  n={sliver['n']}  n_legal={sliver['n_legal']}"
-            f"  enum_limit={sliver['enum_limit']}  node_limit={sliver['node_limit']}"
         )
-    lines.append(_tier_needed_line(block["tier_needed"]))
     lines.append(
-        f"  exact fallback  enum_limit={block['enum_limit']}  node_limit={block['node_limit']}"
-    )
-    lines.append(
-        "  chance baseline (safe opens / hidden cells, mean per item; "
-        "exact_open_count when logged, otherwise oracle forced opens) "
+        "  chance baseline (must-safe opens / hidden cells, mean per item; "
+        "sat_open_count when logged, else exact_open_count, else oracle forced opens) "
         f"{_num(block['chance'])}"
     )
     return lines
@@ -503,20 +475,8 @@ def _render_multi_step(block: dict) -> list[str]:
         lines.append(
             f"  tier {tier:<10} reasoning {_num(sliver['reasoning'])}"
             f"  n={sliver['n']}  n_legal={sliver['n_legal']}"
-            f"  enum_limit={sliver['enum_limit']}  node_limit={sliver['node_limit']}"
         )
-    lines.append(_tier_needed_line(block["tier_needed"]))
-    lines.append(
-        f"  exact fallback  enum_limit={block['enum_limit']}  node_limit={block['node_limit']}"
-    )
     return lines
-
-
-def _tier_needed_line(block: dict) -> str:
-    parts = "  ".join(f"{tier} {block['counts'][tier]}" for tier in TIERS)
-    return (
-        f"  tier_needed on supported steps  n={block['n']}  {parts}  none {block['none']}"
-    )
 
 
 def _render_requests(block: dict) -> list[str]:

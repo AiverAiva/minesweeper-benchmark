@@ -1,11 +1,9 @@
 """Label for one model reply.
 
-With a valid tool call the order is: engine rejection (illegal), a lost game
-(mine), a flag placed on a cell that is not a mine (misflag), an unflag of a
-proved mine (misflag), membership in the exact safe or mine set (supported),
-then lucky. Removing a flag from a proved safe cell is supported. The tiered
-oracle is stored beside the label. It decides the label only when the exact
-judge reports enum_limit or node_limit.
+With a valid tool call the order is: membership in the SAT-proved action set
+(supported), engine rejection (illegal), a lost game (mine), a flag placed on
+a cell that is must-safe (misflag), then lucky. Removing a flag from a proved
+safe cell is supported. The generation oracle is not used to decide the label.
 
 Without a valid tool call (`classify_reply`) the order is: deadline (the
 wall-clock limit cut the stream), truncated (finish_reason=length), rescued
@@ -21,6 +19,7 @@ LEGAL is the reasoning-rate denominator: supported / (supported + lucky + mine
 from __future__ import annotations
 
 from msbench.engine import EngineError, EngineSession
+from msbench.sat_judge import SAFE, InconsistentBoard, Judge, parse_board_text
 
 LABELS = ("supported", "lucky", "mine", "misflag", "illegal", "rescued", "truncated", "deadline", "format")
 LEGAL = ("supported", "lucky", "mine", "misflag")
@@ -41,9 +40,34 @@ def hidden_count(board_text: str) -> int:
     return sum(line.count("#") for line in lines[start:])
 
 
-def prefetch(session: EngineSession) -> tuple[dict, dict]:
-    """Oracle set and exact judge for the current board, before a model call."""
-    return _forced_view(session, None), _exact_view(session, None)
+def prefetch(session: EngineSession, board_text: str | None = None) -> tuple[dict, dict, Judge]:
+    """Oracle description and SAT judge for the current board, before a model call."""
+    judged = _forced_view(session, None)
+    text = board_text if board_text is not None else session.board_text()
+    proven, judge = sat_view(text)
+    return judged, proven, judge
+
+
+def sat_view(board_text: str, judge: Judge | None = None) -> tuple[dict, Judge]:
+    """Build the complete SAT view of a visible board (must-safe / must-mine cells)."""
+    mines_total, grid = parse_board_text(board_text)
+    if judge is None:
+        try:
+            judge = Judge(grid, mines_total)
+        except InconsistentBoard as error:
+            raise EngineError("sat", f"visible board is inconsistent: {error}") from error
+    safe, mines = judge.forced_cells()
+    opens = [_cell_action("open", cell) for cell in sorted(safe) if grid[cell[0]][cell[1]] == "#"]
+    flags = [_cell_action("flag", cell) for cell in sorted(mines) if grid[cell[0]][cell[1]] == "#"]
+    unflags = [_cell_action("flag", cell) for cell in sorted(safe) if grid[cell[0]][cell[1]] == "F"]
+    proven = {
+        "sat_status": "ok",
+        "sat_actions": opens + flags + unflags,
+        "sat_open_count": len(opens),
+        "grid": grid,
+        "mines_total": mines_total,
+    }
+    return proven, judge
 
 
 def classify_reply(
@@ -52,6 +76,8 @@ def classify_reply(
     judged: dict | None = None,
     proven: dict | None = None,
     *,
+    judge: Judge | None = None,
+    board_text: str | None = None,
     finish_reason: str | None = None,
     deadline: bool = False,
     text: str = "",
@@ -59,24 +85,27 @@ def classify_reply(
     """Label a whole reply: tool call first, then the no-move outcomes and the text rescue."""
     from msbench.analysis import rescue_action
 
-    judged = _forced_view(session, judged)
-    proven = _exact_view(session, proven)
-    if action is not None:
-        return classify(session, action, judged, proven)
-    outcome = classify(session, None, judged, proven)
-    if deadline:
-        outcome["label"] = "deadline"
-        return outcome
-    if finish_reason == "length":
-        outcome["label"] = "truncated"
-        return outcome
-    rescued = rescue_action(text)
-    if rescued is None:
-        return outcome
-    inner = classify(session, rescued, judged, proven)
-    inner["rescued_label"] = inner["label"]
-    inner["label"] = "rescued"
-    return inner
+    judged, proven, judge, own = _resolve_views(session, judged, proven, judge, board_text)
+    try:
+        if action is not None:
+            return classify(session, action, judged, proven, judge=judge)
+        outcome = classify(session, None, judged, proven, judge=judge)
+        if deadline:
+            outcome["label"] = "deadline"
+            return outcome
+        if finish_reason == "length":
+            outcome["label"] = "truncated"
+            return outcome
+        rescued = rescue_action(text)
+        if rescued is None:
+            return outcome
+        inner = classify(session, rescued, judged, proven, judge=judge)
+        inner["rescued_label"] = inner["label"]
+        inner["label"] = "rescued"
+        return inner
+    finally:
+        if own and judge is not None:
+            judge.close()
 
 
 def classify(
@@ -84,87 +113,83 @@ def classify(
     action: dict | None,
     judged: dict | None = None,
     proven: dict | None = None,
+    *,
+    judge: Judge | None = None,
+    board_text: str | None = None,
 ) -> dict:
-    judged = _forced_view(session, judged)
-    proven = _exact_view(session, proven)
-    actions = judged.get("actions") or []
-    exact_actions = proven.get("actions") or []
-    status = proven.get("exact_status") or "ok"
-    support = exact_actions if status == "ok" else actions
-    outcome = {
-        "forced_tier": judged.get("tier"),
-        "forced_actions": actions,
-        "forced_count": len(actions),
-        "forced_open_count": _open_count(actions),
-        "exact_status": status,
-        "exact_actions": exact_actions,
-        "exact_open_count": _open_count(exact_actions) if status == "ok" else _open_count(actions),
-        "tier_needed": tier_needed(proven, action),
-        "action": None,
-        "status_after": None,
-        "text_after": None,
-        "detail": None,
-        "label": "format",
-    }
-    if action is None:
-        return outcome
-    outcome["action"] = action
-    supported = _is_supported(support, action)
-    applied = session.apply(action)
-    if not applied.get("ok"):
-        if supported and status == "ok":
-            raise EngineError(
-                str(applied.get("error") or "apply"),
-                f"exact action failed to apply: {applied.get('detail') or action}",
-            )
-        if applied.get("error") == "illegal":
-            outcome["label"] = "illegal"
-            outcome["detail"] = applied.get("detail")
+    judged, proven, judge, own = _resolve_views(session, judged, proven, judge, board_text)
+    try:
+        actions = judged.get("actions") or []
+        sat_actions = proven.get("sat_actions") or []
+        outcome = {
+            "forced_tier": judged.get("tier"),
+            "forced_actions": actions,
+            "forced_count": len(actions),
+            "forced_open_count": _open_count(actions),
+            "sat_status": proven.get("sat_status") or "ok",
+            "sat_actions": sat_actions,
+            "sat_open_count": proven.get("sat_open_count") if "sat_open_count" in proven else _open_count(sat_actions),
+            "action": None,
+            "status_after": None,
+            "text_after": None,
+            "detail": None,
+            "label": "format",
+        }
+        if action is None:
             return outcome
-        raise EngineError(str(applied.get("error") or "apply"), str(applied.get("detail") or ""))
-    outcome["status_after"] = applied.get("status")
-    outcome["text_after"] = applied.get("text")
-    if applied.get("status") == "lost":
-        outcome["label"] = "mine"
-        return outcome
-    placed_flag = action.get("kind") == "flag" and applied.get("flag_placed") is True
-    if placed_flag and not applied.get("cell_is_mine"):
-        outcome["label"] = "misflag"
-        return outcome
-    removed_flag = action.get("kind") == "flag" and applied.get("flag_placed") is False
-    if removed_flag:
+        outcome["action"] = action
+        supported = _is_provable(judge, action)
+        applied = session.apply(action)
+        if not applied.get("ok"):
+            if supported:
+                raise EngineError(
+                    str(applied.get("error") or "apply"),
+                    f"proved action failed to apply: {applied.get('detail') or action}",
+                )
+            if applied.get("error") == "illegal":
+                outcome["label"] = "illegal"
+                outcome["detail"] = applied.get("detail")
+                return outcome
+            raise EngineError(str(applied.get("error") or "apply"), str(applied.get("detail") or ""))
+        outcome["status_after"] = applied.get("status")
+        outcome["text_after"] = applied.get("text")
         if supported:
+            if applied.get("status") == "lost":
+                raise EngineError("sat", f"proved action lost the game: {action}")
             outcome["label"] = "supported"
-        elif _role(proven, action) == "mine":
+            return outcome
+        if applied.get("status") == "lost":
+            outcome["label"] = "mine"
+            return outcome
+        if _is_misflag(judge, proven, action):
             outcome["label"] = "misflag"
-        else:
-            outcome["label"] = "lucky"
+            return outcome
+        outcome["label"] = "lucky"
         return outcome
-    outcome["label"] = "supported" if supported else "lucky"
-    return outcome
+    finally:
+        if own and judge is not None:
+            judge.close()
 
 
-def tier_needed(proven: dict, action: dict | None) -> str | None:
-    """Tier of a proved open, a proved flag, or a proved chord.
-
-    Any other move, including an open of a mine and a flag on a safe cell,
-    has no tier. A chord's tier is the deepest tier among the cells it opens.
-    """
-    if not action or (proven.get("exact_status") or "ok") != "ok":
-        return None
-    wanted = _action_key(action)
-    match = next(
-        (item for item in proven.get("actions") or [] if _action_key(item) == wanted and item.get("tier")),
-        None,
-    )
-    if match is None:
-        return None
-    kind = action.get("kind")
-    if kind in ("open", "chord"):
-        return match.get("tier")
-    if kind == "flag" and _role(proven, action) == "mine":
-        return match.get("tier")
-    return None
+def _resolve_views(
+    session: EngineSession,
+    judged: dict | None,
+    proven: dict | None,
+    judge: Judge | None,
+    board_text: str | None,
+) -> tuple[dict, dict, Judge, bool]:
+    judged = _forced_view(session, judged)
+    own = False
+    if judge is None:
+        text = board_text if board_text is not None else session.board_text()
+        built, judge = sat_view(text)
+        if proven is None:
+            proven = built
+        own = True
+    elif proven is None:
+        text = board_text if board_text is not None else session.board_text()
+        proven, _ = sat_view(text, judge)
+    return judged, proven, judge, own
 
 
 def _forced_view(session: EngineSession, judged: dict | None) -> dict:
@@ -180,37 +205,38 @@ def _forced_view(session: EngineSession, judged: dict | None) -> dict:
     return judged
 
 
-def _exact_view(session: EngineSession, proven: dict | None) -> dict:
-    if proven is None:
-        proven = session.exact()
-    if not isinstance(proven.get("actions"), list):
-        raise EngineError("protocol", "engine exact response has no actions list")
-    status = proven.get("exact_status") or "ok"
-    if status not in ("ok", "enum_limit", "node_limit"):
-        raise EngineError("protocol", f"unknown exact_status {status}")
-    return proven
-
-
 def _open_count(actions: list) -> int:
     return sum(1 for item in actions if item.get("kind") == "open")
 
 
-def _role(proven: dict, action: dict) -> str | None:
+def _cell_action(kind: str, cell: tuple[int, int]) -> dict:
+    return {"kind": kind, "at": {"row": cell[0] + 1, "col": cell[1] + 1}}
+
+
+def _action_tuple(action: dict) -> tuple[str, int, int]:
     at = action.get("at") or {}
-    for cell in proven.get("cells") or []:
-        if cell.get("row") == at.get("row") and cell.get("col") == at.get("col"):
-            return cell.get("role")
-    return None
+    return (str(action.get("kind")), int(at["row"]), int(at["col"]))
 
 
-def _is_supported(actions: list, action: dict) -> bool:
-    wanted = _action_key(action)
-    return any(_action_key(item) == wanted for item in actions)
+def _is_provable(judge: Judge, action: dict) -> bool:
+    try:
+        return judge.is_provable(_action_tuple(action))
+    except (KeyError, TypeError, ValueError):
+        return False
 
 
-def _action_key(action: dict) -> tuple:
+def _is_misflag(judge: Judge, proven: dict, action: dict) -> bool:
+    if action.get("kind") != "flag":
+        return False
     at = action.get("at") or {}
-    return (action.get("kind"), at.get("row"), at.get("col"))
+    try:
+        row, col = int(at["row"]) - 1, int(at["col"]) - 1
+    except (KeyError, TypeError, ValueError):
+        return False
+    grid = proven.get("grid") or judge.grid
+    if not (0 <= row < len(grid) and 0 <= col < len(grid[row])):
+        return False
+    return grid[row][col] == "#" and judge.status((row, col)) == SAFE
 
 
 def replay_gold(session: EngineSession, fixture: dict) -> None:

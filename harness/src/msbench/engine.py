@@ -49,6 +49,7 @@ class EngineSession:
         self.proc: subprocess.Popen[bytes] | None = None
         self.stderr: list[bytes] = []
         self._thread: threading.Thread | None = None
+        self._board_text: str | None = None
 
     def __enter__(self) -> EngineSession:
         if not self.binary.is_file():
@@ -87,6 +88,11 @@ class EngineSession:
         if self._thread is not None:
             self._thread.join(timeout=1)
         self.proc = None
+
+    def board_text(self) -> str:
+        if not self._board_text:
+            raise EngineError("protocol", "no board text is loaded")
+        return self._board_text
 
     def new_fixture(self, fixture: dict) -> dict:
         return self._checked({"op": "new_fixture", "fixture": fixture})
@@ -128,6 +134,8 @@ class EngineSession:
             raise EngineError("parse", text[:500]) from error
         if not isinstance(response, dict):
             raise EngineError("parse", text[:500])
+        if response.get("ok") and isinstance(response.get("text"), str):
+            self._board_text = response["text"]
         return response
 
     def _drain_stderr(self) -> None:
