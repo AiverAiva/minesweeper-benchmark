@@ -1,4 +1,4 @@
-"""Relabel an existing JSONL log with the exact mine-count rules.
+"""Relabel an existing JSONL log with the SAT step judge.
 
 No model call. Each multi-step episode is replayed from its fixture. Each
 one-step record is restored from the gold prefix of the same length. After
@@ -62,7 +62,7 @@ def rescore_log(session: EngineSession, path: Path, hints: list[Path]) -> tuple[
                 lines.append(f"  {row['text']}")
                 continue
             rows.append(row)
-            lines.append(f"  {row['text']}  tier_needed={row['tier'] or '-'}")
+            lines.append(f"  {row['text']}")
     changed = sum(1 for row in rows if row["old"] != row["new"])
     lines.append(
         f"changed {changed} of {len(rows)}  "
@@ -186,7 +186,6 @@ def _row(record: dict, outcome: dict, board: str) -> dict:
     return {
         "old": old,
         "new": new,
-        "tier": outcome.get("tier_needed"),
         "text": text,
         "status_after": outcome.get("status_after"),
         "board": board,

@@ -31,30 +31,35 @@ def scripted(action: dict | None, transport: str | None = None) -> Completion:
     )
 
 
-def test_exact_is_judged_before_the_model_is_asked(session):
+def test_sat_is_judged_before_the_model_is_asked(session, monkeypatch):
     order = []
-    original_exact = session.exact
     original_forced = session.forced
+    from msbench.sat_judge import Judge as RealJudge
+    import msbench.sat_judge as sat_mod
+    import msbench.score as score_mod
 
     def forced():
         order.append("forced")
         return original_forced()
 
-    def exact(node_limit=None):
-        order.append("exact")
-        return original_exact(node_limit)
+    class WrappedJudge(RealJudge):
+        def __init__(self, *args, **kwargs):
+            order.append("sat")
+            super().__init__(*args, **kwargs)
 
     session.forced = forced
-    session.exact = exact
+    monkeypatch.setattr(sat_mod, "Judge", WrappedJudge)
+    monkeypatch.setattr(score_mod, "Judge", WrappedJudge)
 
     def complete(_prompt):
         order.append("model")
         return scripted({"kind": "open", "at": {"row": 3, "col": 1}})
 
     records = run_one_step(session, TEXTBOOK, "textbook", META, complete)
-    assert order == ["forced", "exact", "model"]
-    assert records[0]["exact_status"] == "ok"
+    assert order == ["forced", "sat", "model"]
+    assert records[0]["sat_status"] == "ok"
     assert records[0]["label"] == "supported"
+    assert "exact_status" not in records[0]
 
 
 def test_one_step_reloads_each_gold_position(session, five_by_five):
